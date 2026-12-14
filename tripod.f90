@@ -16,6 +16,16 @@ module tripod
     double precision, parameter :: f_drift = 0.8
     double precision, parameter,dimension(nrad_max,Nm_s) :: Sig_floor_tri = 1e-10 ! g/cm^2, floor for the surface density of the dust in each bin to avoid numerical issues, this can be adjusted as needed
     double precision, parameter :: cfl_tri = 1d-1
+    ! growth_fudge (not part of tripodpy): inside 1 AU, where v_rel(4,5) is within 5 % of v_frag, the s_max growth
+    ! rate and smax_dot_hyd are scaled by OmegaK(1 AU)/OmegaK(r). This allows longer time steps near the fragmentation
+    ! limit. .false. gives the unmodified tripodpy growth, which needs more (shorter) steps.
+    ! Defined here rather than in parameters.h: gfortran includes planete_tripodf/parameters.h for this file, not ../parameters.h.
+    logical, parameter :: use_growth_fudge = .true.
+    ! Gas advection of the dust: .true. moves the dust with the gas radial velocity passed to update_dust (v_gas_in;
+    ! planete passes vrad_gas_sd, the same velocity its two-pop model uses), as tripodpy does.
+    ! .false. sets v_gas = 0 (dust only drifts relative to the gas), the behaviour before 2026-12-14. Then the inner
+    ! pressure maximum is a closed trap for the small, fragmentation-limited grains (see dust_model_comparison/README.md).
+    logical, parameter :: use_gas_velocity = .true.
 
 
 
@@ -94,7 +104,7 @@ end subroutine init_tripod
 !!!
 
 
-subroutine update_tripod(R,eta,T,mump,OmegaK,mfp,Sigma,cs,H_gas,dt,area,Ri)
+subroutine update_tripod(R,eta,T,mump,OmegaK,mfp,Sigma,cs,H_gas,dt,area,Ri,v_gas_in)
 
     implicit none
 
@@ -110,7 +120,8 @@ subroutine update_tripod(R,eta,T,mump,OmegaK,mfp,Sigma,cs,H_gas,dt,area,Ri)
     double precision, intent(in) :: dt
     double precision, intent(in) :: area(nrad_max)
     double precision, intent(in) :: Ri(nrad_max+1)
-    call update_dust(R,eta,T,mump,OmegaK,mfp,Sigma,cs,H_gas)
+    double precision, intent(in), optional :: v_gas_in(nrad_max) ! gas radial velocity [cm/s], see update_dust
+    call update_dust(R,eta,T,mump,OmegaK,mfp,Sigma,cs,H_gas,v_gas_in)
     call integrate_dust_lapack(area,R,Ri,Sigma,dt)
     
     !IO stuff
@@ -285,7 +296,7 @@ end subroutine Sigma_initial
 
 
 
-subroutine update_dust(R,eta,T,mump,OmegaK,mfp,Sigma,cs,H_gas)
+subroutine update_dust(R,eta,T,mump,OmegaK,mfp,Sigma,cs,H_gas,v_gas_in)
     implicit none
 
     double precision, intent(in) :: R(nrad_max)
@@ -297,7 +308,10 @@ subroutine update_dust(R,eta,T,mump,OmegaK,mfp,Sigma,cs,H_gas)
     double precision, intent(in) :: Sigma(nrad_max)
     double precision, intent(in) :: cs(nrad_max)
     double precision, intent(in) :: H_gas(nrad_max)
-    !local variables 
+    ! Gas radial velocity [cm/s] at the cell centres, < 0 inward (planete: vrad_gas_sd). Used if use_gas_velocity.
+    ! Absent (standalone static-disk tests, and initialize_dust at t = 0 before planete has a gas velocity): v_gas = 0.
+    double precision, intent(in), optional :: v_gas_in(nrad_max)
+    !local variables
     double precision :: fi_tot(nrad_max+1,Nm_s), fi_diffusive(nrad_max+1,Nm_s),fi_advective(nrad_max+1,Nm_s)
     double precision :: v_gas(nrad_max),v_rad_vrel(nrad_max,Nm_s)
     ! add all the updater funtions here, for example
@@ -322,8 +336,15 @@ subroutine update_dust(R,eta,T,mump,OmegaK,mfp,Sigma,cs,H_gas)
     D_tri(nrad_max-2+1:,:) = 0d0
     !print *, "vrad."
     !secoind argument is nu 
-    call v_visc(Sigma,alpha_rad_tri*cs*H_gas,R,Ri_tri,v_gas,nrad_max)
-    v_gas = 0d0
+    if (use_gas_velocity .and. present(v_gas_in)) then
+        ! dust is advected with the gas as in tripodpy (vrad below: v = v_gas/(1+St^2) + drift)
+        v_gas = v_gas_in
+    else
+        ! no gas motion. (v_visc would use alpha_rad_tri, the dust diffusion alpha, not the gas viscosity, so it is
+        ! not planete's gas velocity; its result is not used.)
+        call v_visc(Sigma,alpha_rad_tri*cs*H_gas,R,Ri_tri,v_gas,nrad_max)
+        v_gas = 0d0
+    end if
     !second argument is vdieftmax
     call vrad(St_tri*f_drift, -eta*R*OmegaK,v_gas, v_rad_tri, nrad_max, Nm_l)
     call vrad(St_tri, -eta*R*OmegaK,v_gas, v_rad_vrel, nrad_max, Nm_l)
@@ -371,7 +392,7 @@ subroutine update_dust(R,eta,T,mump,OmegaK,mfp,Sigma,cs,H_gas)
     call s_hyd(Fi_tot,Ri_tri,S_hyd_tri,nrad_max,Nm_s)
     S_tot_tri = S_coag_tri + S_hyd_tri
     call def_smax_hyd(smax_dot_hyd,Sigma,cs,R,Ri_tri)
-    call growth_fudge(OmegaK)
+    if (use_growth_fudge) call growth_fudge(OmegaK)
     !print * ,"update complete"
     call enforce_f()
     !write(*,*) "test_quantity",Ri_tri(:10)
@@ -616,7 +637,7 @@ subroutine integrate_dust_lapack(area,R,Ri,Sigma,dt)
     integer, parameter :: LDAB = 3*Nm_s + 1
     integer, parameter :: N_tot = int(nrad_max*Nm_s+nrad_max)
     double precision :: Y_band(LDAB,N_tot)  
-    integer :: IPIV(nrad_max), info
+    integer :: IPIV(N_tot), info   ! dgbsv writes IPIV(1:N_tot)
 
 
     call Y_jacobian_band(area,R,Ri,Sigma,dt,Y_band)
@@ -666,7 +687,7 @@ subroutine Y_jacobian_band(area,R,Ri,Sigma,dt,YJ_band)
     call jacobian_hydrodynamic_generator(area,D_tri(:,3),R,Ri,Sigma,v_rad_tri(:,3),A,B,C,nrad_max,1)
 
     do p = 2, nrad_max
-        YJ_band(2*KL+2, nrad_max*nm_s+p) = A(p)
+        YJ_band(2*KL+2, nrad_max*nm_s+p-1) = A(p)   ! J(p,p-1) = A(p), as in Y_jacobian and the Sigma block
         YJ_band(2*KL+1, nrad_max*nm_s+p) = B(p)
         YJ_band(2*KL, nrad_max*nm_s+p) = C(p-1)
     end do
