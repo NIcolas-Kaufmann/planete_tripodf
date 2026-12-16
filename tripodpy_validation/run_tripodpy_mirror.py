@@ -50,7 +50,9 @@ VARIABLES_TP_F90 = os.path.join(HERE, "..", "..", "variables_tp.f90")
 AU_PL = 1.495978707e13
 YR_PL = 365.25 * 86400.0
 UMA_PL = 1.660539040e-24
-MU = 2.27 * UMA_PL          # mump in disk_evo.f90
+MU = 2.27 * UMA_PL          # mump in disk_evo.f90 before 2026-12-14
+KB_PL = 1.38064852e-16      # planete unitsPL kb (CODATA 2014); since 2026-12-14 TriPoD gets mump = kb T / cs2_mid
+DISK_EVO_F90 = os.path.join(HERE, "..", "..", "disk_evo.f90")
 
 
 # ------------------------------------------------------------------------------------------------------------
@@ -217,7 +219,7 @@ def use_fortran_step_control():
 
 
 def build(planete_dir, variant, growth_fudge, dt_cap_yr, mstar=None, alpha=None, quiet=False, gas_velocity="auto",
-          step_control="tripodpy", gas_refresh="auto"):
+          step_control="tripodpy", gas_refresh="auto", mu="auto"):
     par = fortran_parameters(planete_dir, mstar, alpha)
     fudge =par["use_growth_fudge"] if growth_fudge == "auto" else (growth_fudge == "on")
     # gas advection of the dust: always in ref; in mirror as the Fortran (use_gas_velocity), unless overridden
@@ -264,8 +266,16 @@ def build(planete_dir, variant, growth_fudge, dt_cap_yr, mstar=None, alpha=None,
     # ---- prescribed gas: TriPoDPy only integrates the dust ----
     sim.gas.nu[...] = 0.0
     sim.gas.nu.updater = None
-    sim.gas.mu[...] = MU
-    sim.gas.mu.updater = None
+    # mean molecular mass: as the Fortran gets it. Since 2026-12-14 disk_evo.f90 passes mump = kb T / cs2_mid
+    # (planete's mean_mol_weight, 2.2792 for the default composition); before, a fixed 2.27 u.
+    if mu == "auto":
+        mu = "2.27" if "2.27d0 * uma" in open(DISK_EVO_F90).read() else "planete"
+    if mu == "planete":
+        sim.gas.mu.updater = lambda s: KB_PL * tab.get("T", s.t) / tab.get("cs", s.t) ** 2
+        sim.gas.mu.update()
+    else:
+        sim.gas.mu[...] = MU
+        sim.gas.mu.updater = None
     sim.gas.Sigma.updater = lambda s: tab.get("Sigma", s.t)
     sim.gas.T.updater = lambda s: tab.get("T", s.t)
     sim.gas.cs.updater = lambda s: tab.get("cs", s.t)
@@ -342,7 +352,7 @@ def build(planete_dir, variant, growth_fudge, dt_cap_yr, mstar=None, alpha=None,
     sim.dust.s.max[...] = gap0["smax"]
     sim.t = gap0["t0"] * YR_PL
     sim.update()
-    return sim, par, dict(gap0=gap0, gap_times=gap_times, gas_t_end_yr=tg[-1] / YR_PL, growth_fudge=fudge, gas_velocity=gas_v, gas_refresh=refresh)
+    return sim, par, dict(gap0=gap0, gap_times=gap_times, gas_t_end_yr=tg[-1] / YR_PL, growth_fudge=fudge, gas_velocity=gas_v, gas_refresh=refresh, mu=mu)
 
 
 def check_t0(sim, gap0, sig_floor):
@@ -370,6 +380,8 @@ def main():
                     help="mirror only; auto = use_growth_fudge from tripod.f90 (must match the binary that made the run)")
     ap.add_argument("--gas_velocity", choices=["auto", "on", "off"], default="auto",
                     help="mirror only; auto = use_gas_velocity from tripod.f90 (absent = off; must match the binary that made the run)")
+    ap.add_argument("--mu", choices=["auto", "planete", "2.27"], default="auto",
+                    help="mean molecular mass: planete = kb T / c_s^2 from the planete gas (Fortran since 2026-12-14); 2.27 = fixed 2.27 u (older binaries); auto reads disk_evo.f90")
     ap.add_argument("--gas_refresh", choices=["auto", "on", "off"], default="auto",
                     help="auto = tripod_refresh_gas_substep from tri_growth_test/parameters.h (absent = off); must match the binary")
     ap.add_argument("--step_control", choices=["tripodpy", "fortran"], default="tripodpy",
@@ -384,10 +396,10 @@ def main():
 
     sim, par, info =build(args.planete_dir, args.variant, args.growth_fudge, args.dt_cap_yr, args.mstar, args.alpha,
                           gas_velocity=args.gas_velocity, step_control=args.step_control,
-                          gas_refresh=args.gas_refresh)
+                          gas_refresh=args.gas_refresh, mu=args.mu)
     print("parameters:", json.dumps({k: par[k] for k in sorted(par)}))
     print(f"variant {args.variant}, growth_fudge {'on' if info['growth_fudge'] and args.variant == 'mirror' else 'off'},"
-          f" gas velocity {'on' if info['gas_velocity'] else 'off'}, gas refresh {'on' if info['gas_refresh'] else 'off'}, step control {args.step_control}, dt cap {args.dt_cap_yr or 'off'} yr, tripodpy {tripodpy.__version__}")
+          f" gas velocity {'on' if info['gas_velocity'] else 'off'}, gas refresh {'on' if info['gas_refresh'] else 'off'}, mu {info['mu']}, step control {args.step_control}, dt cap {args.dt_cap_yr or 'off'} yr, tripodpy {tripodpy.__version__}")
     ok = check_t0(sim, info["gap0"], par["sig_floor"])
     if args.check_only:
         sys.exit(0 if ok else 1)
@@ -407,7 +419,7 @@ def main():
     with open(os.path.join(args.out, "run_info.json"), "w") as f:
         json.dump(dict(planete_dir=os.path.abspath(args.planete_dir), variant=args.variant,
                        growth_fudge=bool(info["growth_fudge"] and args.variant == "mirror"),
-                       gas_velocity=bool(info["gas_velocity"]), gas_refresh=bool(info["gas_refresh"]),
+                       gas_velocity=bool(info["gas_velocity"]), gas_refresh=bool(info["gas_refresh"]), mu=info["mu"],
                        step_control=args.step_control, dt_cap_yr=args.dt_cap_yr,
                        t_end_yr=t_end, tripodpy=tripodpy.__version__, parameters=par, t0_check_ok=bool(ok)), f, indent=1)
 

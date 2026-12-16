@@ -88,8 +88,32 @@ module tripod
     !output name
     character(len=*),parameter :: outfile_name = "gap"
 
-    !grid_stuff 
+    !grid_stuff
     double precision, dimension(nrad_max+1) :: Ri_tri
+
+    ! ---- pebble accretion by planets (pebble_accretion_mode 11/12 in planete's pebble_acc.f90) ----
+    ! Polydisperse rate of Eriksson et al. (2026, Sect. 3.2; Lyra et al. 2023) over the TriPoD size distribution.
+    ! Design: plenete_source/tripod_pebble_accretion/DESIGN.md.
+    ! Gas state of the last update_dust call (the accretion rate is evaluated on the same state as the dust):
+    double precision, dimension(nrad_max) :: R_last_tri = 0.d0, Sigma_g_last_tri = 0.d0, mfp_last_tri = 0.d0, &
+                                             eta_last_tri = 0.d0, Hgas_last_tri = 0.d0, OmegaK_last_tri = 0.d0, &
+                                             vgas_last_tri = 0.d0
+    ! Explicit dust source [g cm^-2 s^-1] (< 0: sink) used by update_dust (S_rhs); set by tripod_pebacc_set_sink.
+    double precision, dimension(nrad_max, Nm_s) :: S_ext_tri = 0.d0
+    ! Bookkeeping per planet [g], per population (Sigma_0, Sigma_1):
+    !  pending: accreted in the current outer step (overwritten by every call of planete's COMPUTE_PEB_ACC);
+    !  owed:    accreted but not yet removed from the dust (carried over until the dust can supply it);
+    !  planned: removal scheduled for the current disk step.
+    integer, parameter :: pebacc_np_max = 100
+    double precision, dimension(pebacc_np_max, Nm_s) :: pebacc_pending = 0.d0, pebacc_owed = 0.d0, pebacc_planned = 0.d0
+    double precision, dimension(pebacc_np_max) :: pebacc_total_acc = 0.d0, pebacc_total_rem = 0.d0
+    integer, dimension(pebacc_np_max) :: pebacc_cell = 0
+    double precision :: pebacc_frac1_last = 1.d0      ! share of the last computed rate taken from Sigma_1
+    integer, parameter :: pebacc_nbin_dec = 21         ! size bins per decade in size (= 7 per decade in mass)
+    double precision, parameter :: pebacc_mass_cut = 0.999d0   ! drop the largest 0.1 % of the dust mass (Eriksson et al.)
+    double precision, parameter :: pebacc_xi_2d = 10.d0        ! 2D limit for xi > 10 (Lyra et al. 2023 eq. 30)
+    double precision, parameter :: pebacc_chi = 0.4d0, pebacc_gamma = 0.65d0  ! drag correction of R_acc
+    double precision, parameter :: pebacc_sink_frac_max = 0.5d0 ! at most this fraction of a cell's dust per disk step
 
 contains
 
@@ -345,6 +369,14 @@ subroutine update_dust(R,eta,T,mump,OmegaK,mfp,Sigma,cs,H_gas,v_gas_in)
         call v_visc(Sigma,alpha_rad_tri*cs*H_gas,R,Ri_tri,v_gas,nrad_max)
         v_gas = 0d0
     end if
+    ! gas state kept for the pebble accretion rate (tripod_pebacc_rate)
+    R_last_tri = R
+    Sigma_g_last_tri = Sigma
+    mfp_last_tri = mfp
+    eta_last_tri = eta
+    Hgas_last_tri = H_gas
+    OmegaK_last_tri = OmegaK
+    vgas_last_tri = v_gas
     !second argument is vdieftmax
     call vrad(St_tri*f_drift, -eta*R*OmegaK,v_gas, v_rad_tri, nrad_max, Nm_l)
     call vrad(St_tri, -eta*R*OmegaK,v_gas, v_rad_vrel, nrad_max, Nm_l)
@@ -380,7 +412,10 @@ subroutine update_dust(R,eta,T,mump,OmegaK,mfp,Sigma,cs,H_gas,v_gas_in)
     !print *, "rhs ", rhs((nrad_max*Nm_s)+nrad_max)
     !print *,"vrel", v_rel_tot_tri(:5,4,5),v_rel_azi_tri(:5,4,5),v_rel_rad_tri(:5,4,5),v_rel_turb_tri(:5,4,5),v_rel_vert_tri(:5,4,5),v_rel_brown_tri(:5,4,5)
     call smax_deriv(v_rel_tot_tri(:,4,5),rho_tri(:,2),rhos_tri(:,3), a_min_tri, a_max_tri,v_frag,Sig_tri,Sig_floor_tri,deriv_s_max,nrad_max,Nm_s)
-    S_rhs = 0.0d0
+    ! explicit sources (pebble accretion sink; zero otherwise), not in the edge cells (as TriPoDPy's S.ext)
+    S_rhs = S_ext_tri
+    S_rhs(1, :) = 0.0d0
+    S_rhs(nrad_max, :) = 0.0d0
     !print *, " scoag"
     call s_coag(pi*(a_tri(:,[1,3])+a_tri(:,[3,2]))**2d0,v_rel_tot_tri(:,[1,3],[3,2]),H_tri(:,[1,3]),m_tri(:,[1,3]),Sig_tri,a_min_tri,a_max_tri,q_eff_tri,Sig_floor_tri,S_coag_tri,nrad_max,Nm_s)
     !print *, "fi "
@@ -390,7 +425,8 @@ subroutine update_dust(R,eta,T,mump,OmegaK,mfp,Sigma,cs,H_gas,v_gas_in)
     fi_tot = fi_diffusive + fi_advective
     !print *, "s_hyd "
     call s_hyd(Fi_tot,Ri_tri,S_hyd_tri,nrad_max,Nm_s)
-    S_tot_tri = S_coag_tri + S_hyd_tri
+    ! include the explicit sources, so that dt_Sigma also limits the step on the sink (TriPoDPy's S.tot has S.ext)
+    S_tot_tri = S_coag_tri + S_hyd_tri + S_rhs
     call def_smax_hyd(smax_dot_hyd,Sigma,cs,R,Ri_tri)
     if (use_growth_fudge) call growth_fudge(OmegaK)
     !print * ,"update complete"
@@ -976,7 +1012,9 @@ subroutine write_output(t,i_output)
             v_rel_tot_tri(i,4,5)
     enddo 
     close(5200+i_output)
-    i_output = i_output +1 
+    i_output = i_output +1
+    ! columns: t [yr], planet, r of its cell [AU], accreted, removed from the dust, owed (Sigma_0), owed (Sigma_1) [M_earth]
+    call tripod_pebacc_write(t)
 end subroutine write_output
 
 !!!!
@@ -1408,7 +1446,306 @@ subroutine growth_fudge(OmegaK)
     end do
 
 
-    
+
 end subroutine growth_fudge
+
+!!!!
+! Pebble accretion by planets with the TriPoD size distribution (planete pebble_accretion_mode 11/12).
+! Rate: Eriksson et al. (2026, arXiv:2603.22550, Sect. 3.2), i.e. Lyra et al. (2023) per size bin, summed.
+! Sink: the accreted mass is removed from Sigma_0/Sigma_1 of the planet's cell as an explicit source (S_ext_tri) during
+! the next disk evolution; s_max is kept (the s_max*Sigma_1 equation gets a_max*S_rhs(:,2)).
+!!!!
+
+pure double precision function bessel_i0e(x)
+    ! exp(-x) I_0(x) for x >= 0 (Abramowitz & Stegun 9.8.1/9.8.2, relative error < 2e-7)
+    double precision, intent(in) :: x
+    double precision :: t, u
+    if (x <= 3.75d0) then
+        t = (x / 3.75d0)**2
+        bessel_i0e = exp(-x) * (1.d0 + t * (3.5156229d0 + t * (3.0899424d0 + t * (1.2067492d0 + t * (0.2659732d0 &
+                     + t * (0.0360768d0 + t * 0.0045813d0))))))
+    else
+        u = 3.75d0 / x
+        bessel_i0e = (0.39894228d0 + u * (0.01328592d0 + u * (0.00225319d0 + u * (-0.00157565d0 + u * (0.00916281d0 &
+                     + u * (-0.02057706d0 + u * (0.02635537d0 + u * (-0.01647633d0 + u * 0.00392377d0)))))))) / sqrt(x)
+    end if
+end function bessel_i0e
+
+pure double precision function bessel_i1e(x)
+    ! exp(-x) I_1(x) for x >= 0 (Abramowitz & Stegun 9.8.3/9.8.4, relative error < 3e-7)
+    double precision, intent(in) :: x
+    double precision :: t, u
+    if (x <= 3.75d0) then
+        t = (x / 3.75d0)**2
+        bessel_i1e = exp(-x) * x * (0.5d0 + t * (0.87890594d0 + t * (0.51498869d0 + t * (0.15084934d0 &
+                     + t * (0.02658733d0 + t * (0.00301532d0 + t * 0.00032411d0))))))
+    else
+        u = 3.75d0 / x
+        bessel_i1e = (0.39894228d0 + u * (-0.03988024d0 + u * (-0.00362018d0 + u * (0.00163801d0 + u * (-0.01031555d0 &
+                     + u * (0.02282967d0 + u * (-0.02895312d0 + u * (0.01787654d0 + u * (-0.00420059d0))))))))) / sqrt(x)
+    end if
+end function bessel_i1e
+
+pure double precision function pebacc_lyra(M_p, Om, dv, St, sig, Hd)
+    ! Mono-disperse pebble accretion rate [g/s] (Eriksson et al. 2026 eqs. 10-14; 2D limit for xi > 10).
+    ! M_p planet mass, Om Keplerian frequency, dv headwind / approach velocity (>= 0), St Stokes number,
+    ! sig dust surface density of this size bin, Hd its scale height.
+    double precision, intent(in) :: M_p, Om, dv, St, sig, Hd
+    double precision :: RH, tp, tau, M_HB, RB, tB, Rhat, Racc, dvt, xi
+    RH = (G * M_p / (3.d0 * Om**2))**(1.d0 / 3.d0)
+    tp = G * M_p / (dv + Om * RH)**3
+    tau = St / Om
+    if (dv > 0.d0) then
+        M_HB = dv**3 / (G * Om) / (8.d0 * St)            ! Bondi-Hill transition (Ormel 2017)
+    else
+        M_HB = 0.d0                                       ! no headwind (pressure maximum): Hill branch
+    end if
+    if (M_p < M_HB) then
+        RB = G * M_p / dv**2
+        tB = RB / dv
+        Rhat = sqrt(4.d0 * tau / tB) * RB
+    else
+        Rhat = (St / 0.1d0)**(1.d0 / 3.d0) * RH
+    end if
+    Racc = Rhat * exp(-pebacc_chi * (tau / tp)**pebacc_gamma)
+    dvt = dv + Om * Racc
+    xi = (Racc / (2.d0 * Hd))**2
+    if (xi < pebacc_xi_2d) then
+        pebacc_lyra = pi * Racc**2 * sig / (sqrt(2.d0 * pi) * Hd) * dvt * (bessel_i0e(xi) + bessel_i1e(xi))
+    else
+        pebacc_lyra = 2.d0 * Racc * sig * dvt
+    end if
+end function pebacc_lyra
+
+pure double precision function pebacc_stokes(a, c)
+    ! Stokes number of size a in cell c (as st_epstein_stokes1)
+    double precision, intent(in) :: a
+    integer, intent(in) :: c
+    if (a < 2.25d0 * mfp_last_tri(c)) then
+        pebacc_stokes = 0.5d0 * pi * a * rhos_tri(c, 1) / Sigma_g_last_tri(c)
+    else
+        pebacc_stokes = 2.d0 / 9.d0 * pi * a**2 * rhos_tri(c, 1) / (mfp_last_tri(c) * Sigma_g_last_tri(c))
+    end if
+end function pebacc_stokes
+
+pure double precision function pebacc_mass_in(c, lo, hi)
+    ! Dust mass per area [g/cm^2] of cell c between sizes lo and hi, for its power law (q_rec) on [a_min, a_max]
+    integer, intent(in) :: c
+    double precision, intent(in) :: lo, hi
+    double precision :: p, l, h, tot, smin, smax
+    smin = a_min_tri(c)
+    smax = a_max_tri(c)
+    l = max(lo, smin)
+    h = min(hi, smax)
+    tot = max(Sig_tri(c, 1) - Sig_floor_tri(c, 1), 0.d0) + max(Sig_tri(c, 2) - Sig_floor_tri(c, 2), 0.d0)
+    if (h <= l .or. tot <= 0.d0) then
+        pebacc_mass_in = 0.d0
+        return
+    end if
+    p = q_rec(c) + 4.d0
+    if (abs(p) < 1.d-10) then
+        pebacc_mass_in = tot * log(h / l) / log(smax / smin)
+    else
+        pebacc_mass_in = tot * (h**p - l**p) / (smax**p - smin**p)
+    end if
+end function pebacc_mass_in
+
+subroutine tripod_pebacc_rate(i, M_p, dv_hw, mdot0, mdot1)
+    ! Polydisperse pebble accretion rate onto a planet of mass M_p [g] in cell i, with approach velocity dv_hw [cm/s].
+    ! Returns the rates [g/s] taken from Sigma_0 (sizes below s_int) and Sigma_1 (above).
+    ! Size bins: log-spaced, pebacc_nbin_dec per decade, edges at a_min, s_int = sqrt(a_min a_max) and a_max; bin masses
+    ! from the power law with q_rec (exactly Sigma_0 and Sigma_1); the largest 0.1 % of the mass is dropped. Each bin's
+    ! rate is limited by its own inflow flux into the cell (interface averages as in pebble_acc.f90, TriPoD transport
+    ! velocity with St*f_drift and the gas velocity).
+    implicit none
+    integer, intent(in) :: i
+    double precision, intent(in) :: M_p, dv_hw
+    double precision, intent(out) :: mdot0, mdot1
+    integer, parameter :: nbmax = 400
+    double precision :: edges(nbmax + 1), sigb(nbmax), wsum(2), cum, tot, smin, smax, sint, p, a, St, Hd, rate, flux
+    double precision :: Sk(3), vk(3), Stc, vl, vr, sl, sr
+    integer :: popb(nbmax), n0, n1, nb, k, jj, c
+    logical :: keep(nbmax)
+
+    mdot0 = 0.d0
+    mdot1 = 0.d0
+    pebacc_frac1_last = 1.d0
+    if (i < 2 .or. i > nrad_max - 1) return
+    smin = a_min_tri(i)
+    smax = a_max_tri(i)
+    if (.not. smax > smin) return
+    sint = sqrt(smin * smax)
+    n0 = max(1, ceiling(pebacc_nbin_dec * log10(sint / smin)))
+    n1 = max(1, ceiling(pebacc_nbin_dec * log10(smax / sint)))
+    if (n0 + n1 > nbmax) then
+        n0 = nbmax / 2
+        n1 = nbmax / 2
+    end if
+    nb = n0 + n1
+    do k = 0, n0
+        edges(k + 1) = smin * (sint / smin)**(dble(k) / dble(n0))
+    end do
+    do k = 1, n1
+        edges(n0 + 1 + k) = sint * (smax / sint)**(dble(k) / dble(n1))
+    end do
+    popb(1:n0) = 1
+    popb(n0 + 1:nb) = 2
+
+    ! bin masses: power law with q_rec, normalised to Sigma_0 and Sigma_1 separately (same as one power law with q_rec)
+    p = q_rec(i) + 4.d0
+    wsum = 0.d0
+    do k = 1, nb
+        if (abs(p) < 1.d-10) then
+            sigb(k) = log(edges(k + 1) / edges(k))
+        else
+            sigb(k) = (edges(k + 1)**p - edges(k)**p) / p
+        end if
+        wsum(popb(k)) = wsum(popb(k)) + sigb(k)
+    end do
+    do k = 1, nb
+        jj = popb(k)
+        if (wsum(jj) > 0.d0) then
+            sigb(k) = max(Sig_tri(i, jj) - Sig_floor_tri(i, jj), 0.d0) * sigb(k) / wsum(jj)
+        else
+            sigb(k) = 0.d0
+        end if
+    end do
+    tot = sum(sigb(1:nb))
+    if (.not. tot > 0.d0) return
+
+    ! mass cut from the small end: keep bins up to (and including) the one that crosses pebacc_mass_cut
+    cum = 0.d0
+    keep = .false.
+    do k = 1, nb
+        keep(k) = .true.
+        cum = cum + sigb(k)
+        if (cum / tot >= pebacc_mass_cut) exit
+    end do
+
+    do k = 1, nb
+        if (.not. keep(k) .or. sigb(k) <= 0.d0) cycle
+        a = sqrt(edges(k) * edges(k + 1))
+        St = pebacc_stokes(a, i)
+        Hd = min(Hgas_last_tri(i) / sqrt(1.d0 + St / alpha_vert_tri(i)), Hgas_last_tri(i))
+        rate = pebacc_lyra(M_p, OmegaK_last_tri(i), max(dv_hw, 0.d0), St, sigb(k), Hd)
+        ! inflow flux of this size interval into cell i
+        do jj = 1, 3
+            c = i - 2 + jj
+            Sk(jj) = pebacc_mass_in(c, edges(k), edges(k + 1))
+            Stc = f_drift * pebacc_stokes(a, c)
+            vk(jj) = (vgas_last_tri(c) + 2.d0 * (-eta_last_tri(c) * R_last_tri(c) * OmegaK_last_tri(c)) * Stc) / (Stc**2 + 1.d0)
+        end do
+        vl = 0.5d0 * (vk(1) + vk(2))
+        vr = 0.5d0 * (vk(2) + vk(3))
+        sl = 0.5d0 * (Sk(1) + Sk(2))
+        sr = 0.5d0 * (Sk(2) + Sk(3))
+        if (vr < 0.d0) then
+            flux = -2.d0 * pi * R_last_tri(i) * sr * vr
+        else if (vl > 0.d0) then
+            flux = 2.d0 * pi * R_last_tri(i) * sl * vl
+        else
+            flux = 0.d0
+        end if
+        rate = min(rate, flux)
+        if (popb(k) == 1) then
+            mdot0 = mdot0 + rate
+        else
+            mdot1 = mdot1 + rate
+        end if
+    end do
+    if (mdot0 + mdot1 > 0.d0) pebacc_frac1_last = mdot1 / (mdot0 + mdot1)
+end subroutine tripod_pebacc_rate
+
+integer function pebacc_locate(d)
+    ! Cell of a planet at distance d [cm], as planet_loc in pebble_acc.f90 (0 if outside cells 2 .. nrad_max-1)
+    double precision, intent(in) :: d
+    integer :: ilow, ihigh, imid
+    pebacc_locate = 0
+    if (d < R_last_tri(2) .or. d > R_last_tri(nrad_max - 1)) return
+    ilow = 2
+    ihigh = nrad_max - 1
+    do while (ihigh - ilow > 1)
+        imid = (ilow + ihigh) / 2
+        if (R_last_tri(imid) > d) then
+            ihigh = imid
+        else
+            ilow = imid
+        end if
+    end do
+    pebacc_locate = ilow
+end function pebacc_locate
+
+subroutine tripod_pebacc_pending(ip, dm0, dm1)
+    ! Mass accreted by planet ip in the current outer step [g], from Sigma_0 and Sigma_1 (overwrites earlier calls of
+    ! the same step: COMPUTE_PEB_ACC can run several times per planet within the structure iterations).
+    integer, intent(in) :: ip
+    double precision, intent(in) :: dm0, dm1
+    if (ip > pebacc_np_max) error stop 'tripod_pebacc_pending: more planets than pebacc_np_max'
+    pebacc_pending(ip, 1) = max(dm0, 0.d0)
+    pebacc_pending(ip, 2) = max(dm1, 0.d0)
+end subroutine tripod_pebacc_pending
+
+subroutine tripod_pebacc_collect(np)
+    ! After the planet step: add this step's accreted masses to the owed masses.
+    integer, intent(in) :: np
+    integer :: ip
+    do ip = 1, min(np, pebacc_np_max)
+        pebacc_owed(ip, :) = pebacc_owed(ip, :) + pebacc_pending(ip, :)
+        pebacc_total_acc(ip) = pebacc_total_acc(ip) + sum(pebacc_pending(ip, :))
+        pebacc_pending(ip, :) = 0.d0
+    end do
+end subroutine tripod_pebacc_collect
+
+subroutine tripod_pebacc_set_sink(dt, np, active, dpl)
+    ! Before the disk evolution over dt: schedule the removal of the owed masses as a constant sink in each planet's
+    ! cell, at most pebacc_sink_frac_max of the dust the cell holds per population (the rest stays owed).
+    double precision, intent(in) :: dt
+    integer, intent(in) :: np
+    logical, intent(in) :: active(np)
+    double precision, intent(in) :: dpl(np)
+    double precision :: avail(nrad_max, Nm_s), area(nrad_max), planned
+    integer :: ip, j, c
+    S_ext_tri = 0.d0
+    pebacc_planned = 0.d0
+    if (.not. dt > 0.d0) return
+    area = pi * (Ri_tri(2:nrad_max + 1)**2 - Ri_tri(1:nrad_max)**2)
+    do j = 1, Nm_s
+        avail(:, j) = max(Sig_tri(:, j) - Sig_floor_tri(:, j), 0.d0) * area
+    end do
+    do ip = 1, min(np, pebacc_np_max)
+        if (active(ip)) pebacc_cell(ip) = pebacc_locate(dpl(ip))
+        c = pebacc_cell(ip)
+        if (c == 0) cycle
+        do j = 1, Nm_s
+            if (.not. pebacc_owed(ip, j) > 0.d0) cycle
+            planned = min(pebacc_owed(ip, j), pebacc_sink_frac_max * avail(c, j))
+            avail(c, j) = avail(c, j) - planned
+            pebacc_planned(ip, j) = planned
+            S_ext_tri(c, j) = S_ext_tri(c, j) - planned / (dt * area(c))
+        end do
+    end do
+end subroutine tripod_pebacc_set_sink
+
+subroutine tripod_pebacc_commit()
+    ! After the disk evolution: the scheduled removal has been applied (TriPoD integrates over the whole dt).
+    pebacc_owed = pebacc_owed - pebacc_planned
+    pebacc_total_rem = pebacc_total_rem + sum(pebacc_planned, dim=2)
+    pebacc_planned = 0.d0
+    S_ext_tri = 0.d0
+end subroutine tripod_pebacc_commit
+
+subroutine tripod_pebacc_write(t)
+    ! Diagnostics at output times: per planet that accreted pebbles, the accreted, removed and owed masses [M_earth].
+    double precision, intent(in) :: t
+    integer :: ip, u
+    if (.not. any(pebacc_total_acc > 0.d0)) return
+    open(newunit=u, file='tripod_pebacc.outputdat', position='append', status='unknown', action='write')
+    do ip = 1, pebacc_np_max
+        if (.not. pebacc_total_acc(ip) > 0.d0) cycle
+        write(u, '(es16.8, i4, 5es16.8)') t, ip, merge(R_last_tri(max(pebacc_cell(ip), 1)) / au, 0.d0, pebacc_cell(ip) > 0), &
+            pebacc_total_acc(ip) / Mearth, pebacc_total_rem(ip) / Mearth, pebacc_owed(ip, 1) / Mearth, pebacc_owed(ip, 2) / Mearth
+    end do
+    close(u)
+end subroutine tripod_pebacc_write
 
 end module tripod

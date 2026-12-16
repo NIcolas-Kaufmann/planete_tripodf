@@ -103,6 +103,10 @@ Options and checks:
   How the kit treats the first output interval follows `--gas_refresh` (below). The remaining differences shrink
   with the coupling interval: 0.31 % (100 yr) → 0.02 % (10 yr) in 0.3–1 AU at 1 kyr. They are the coupling's
   time resolution, not the port.
+* **`--mu auto|planete|2.27`**: the mean molecular mass. `planete` = k_B·T/c_s² from the planete gas, which is what
+  the Fortran gets since 2026-12-14 (2.2792 for the default composition). `2.27` = the fixed 2.27 u of older binaries.
+  `auto` checks `disk_evo.f90`. It is stored in `run_info.json`. Where all TriPoD parameters are set:
+  `planete_tripodf/PARAMETERS.md`.
 * **`--gas_refresh auto|on|off`**: whether planete refreshed TriPoD's gas every gas substep
   (`tripod_refresh_gas_substep` in `tri_growth_test/parameters.h`, 2026-12-14; absent = off). It decides how the kit
   treats the first output interval, where planete writes `vrad_gas = 0` at t = 0:
@@ -146,6 +150,7 @@ radial zones (zone medians).
 | **mode 2, gas velocity on**, `disk_dt 1d2`, `dt_no_pl 100` (10 kyr) | mirror, gas velocity on, `--step_control fortran` (26 s) | 0–10 kyr | 0.43 % | 1.67 % (100 yr) | 0.0019 % | PASS |
 | **mode 2, gas velocity on, gas refresh per substep**, `disk_dt 1d2`, `dt_no_pl 100` (20 kyr) | mirror, `--step_control fortran` | 0–20 kyr | 0.61 % | 0.23 % | 0.0017 % | PASS |
 | same, 10 yr coupling (`dt_min 10`, `dt_no_pl 10`, `disk_dt 1d1`, 3 kyr) | mirror, `--step_control fortran` | 0–3 kyr | 0.026 % | 0.22 % (10 yr) | 0.0000 % | PASS |
+| mode 2, gas velocity on, refresh, **μ from k_B T/c_s²**, `disk_dt 1d2`, `dt_no_pl 100` (20 kyr) | mirror, `--mu planete`, `--step_control fortran` | 0–20 kyr | 0.61 % | 0.11 % | 0.0017 % | PASS |
 
 Notes:
 * The only failure comes from TriPoDPy, not from the port. Without the cap, s_max in 0.1–0.3 AU jumps between
